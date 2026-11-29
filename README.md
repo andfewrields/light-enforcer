@@ -13,8 +13,8 @@ Normally that takes a full ECX node (hundreds of GB) plus
 
 `light-enforcer` replaces both with one small program. It:
 
-1. **connects to ECX** by itself (`--network mainnet`, or betanet), finding
-   peers through its DNS seeds;
+1. **connects to ECX mainnet** by itself (or betanet, with `--network`),
+   finding peers through its DNS seeds;
 2. **downloads all the headers** (about 80 MB), checking proof of work and
    difficulty (Bitcoin's adjustment, the reset at ECX's fork and, on
    mainnet, its dampened adjustment every 288 blocks after it), and follows
@@ -53,7 +53,7 @@ No settings are needed. On the first start it syncs the headers (about 2
 minutes), then scans the blocks (a few minutes); later starts resume in
 seconds. Stop it with Ctrl-C: it saves its progress.
 
-It's ready once it serves a tip, the betanet tip:
+It's ready once it serves a tip, ECX's tip:
 
 ```bash
 curl -s -X POST -d '{}' http://127.0.0.1:50051/cusf.mainchain.v1.ValidatorService/GetChainTip
@@ -82,7 +82,7 @@ nothing else (but don't run both on the same machine on the same port).
 | `--serve-addr` | `127.0.0.1:50051` | where SideBoost reaches it |
 | `--data-dir` | `~/.light-enforcer/<network>` | where it keeps headers and scan results |
 | `--scan-start-height` | the network's fork | first block downloaded (mainnet 973,728, betanet 967,680) |
-| `--network` | `betanet` | `mainnet` (see "Status" below), or `regtest`, for tests |
+| `--network` | `mainnet` | or `betanet`, or `regtest`, for tests |
 | `--assume-slot-active` | off | report deposits to slot 83 before it is active (see below) |
 
 More detail in the logs with `RUST_LOG=debug`. The defaults for the start
@@ -92,11 +92,12 @@ height, the confirmations and the slot are constants in
 
 ## Status
 
-ECX mainnet support is new: the difficulty rules are tested against a
-reference of ECX's code, and the BIP300 rules follow bip300301_enforcer's
-`master` (aggregated deposits, #696), but neither has yet been checked
-against real mainnet headers or against a full enforcer at `master` (see
-"Tests"). Until then the default network stays betanet.
+Checked against ECX mainnet's headers (synced from genesis to the tip,
+height 986,011, through the fork's reset and 42 of its dampened
+retargets, rejecting none) and against a full bip300301_enforcer at
+`master` (`da0f124`, after #696) on ECX regtest (see "Tests"). Its BIP300
+rules are `master`'s, which no release has yet: v1.0.1 numbers deposits
+differently (SideBoost doesn't use either numbering).
 
 ## What to know
 

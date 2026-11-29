@@ -32,9 +32,8 @@ use crate::params::{DEFAULT_CONFIRMATIONS, Params, SIDEBOOST_SLOT};
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// The ECX network: betanet, mainnet (new, not yet checked against a
-    /// full enforcer: see the README's "Status"), or regtest (ECX's build's)
-    #[arg(long, default_value = "betanet")]
+    /// The ECX network: mainnet, betanet, or regtest (ECX's build's)
+    #[arg(long, default_value = "mainnet")]
     network: String,
     /// Blocks with more confirmations than this are assumed fully valid;
     /// no other block is used (0: up to the tip, as a full enforcer)
@@ -72,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     let params = Params::from_name(&cli.network)
-        .with_context(|| format!("unknown network `{}`: betanet, mainnet or regtest", cli.network))?;
+        .with_context(|| format!("unknown network `{}`: mainnet, betanet or regtest", cli.network))?;
     let datadir = match cli.data_dir {
         Some(dir) => dir,
         None => PathBuf::from(std::env::var_os("HOME").context("no HOME: pass --data-dir")?)
