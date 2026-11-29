@@ -7,7 +7,7 @@
 //!
 //! It follows ECX over P2P: it downloads every header (checking proof of
 //! work and difficulty, and following the most work), and the blocks from
-//! the scan start height on (`params::SCAN_START_HEIGHT`), which it scans for
+//! the network's scan start height on (mainnet's fork, `params::SCAN_START_HEIGHT`), which it scans for
 //! SideBoost's sidechain slot only (`params::SIDEBOOST_SLOT`), discarding
 //! everything else. Blocks with more than `--confirmations` confirmations
 //! are assumed fully valid, and it uses no other. It serves SideBoost nodes
@@ -32,7 +32,8 @@ use crate::params::{DEFAULT_CONFIRMATIONS, Params, SIDEBOOST_SLOT};
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {
-    /// The ECX network: betanet, or regtest (the betanet build's)
+    /// The ECX network: betanet, mainnet (new, not yet checked against a
+    /// full enforcer: see the README's "Status"), or regtest (ECX's build's)
     #[arg(long, default_value = "betanet")]
     network: String,
     /// Blocks with more confirmations than this are assumed fully valid;
@@ -71,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     let params = Params::from_name(&cli.network)
-        .with_context(|| format!("unknown network `{}`: betanet or regtest", cli.network))?;
+        .with_context(|| format!("unknown network `{}`: betanet, mainnet or regtest", cli.network))?;
     let datadir = match cli.data_dir {
         Some(dir) => dir,
         None => PathBuf::from(std::env::var_os("HOME").context("no HOME: pass --data-dir")?)

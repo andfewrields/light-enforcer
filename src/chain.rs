@@ -6,8 +6,9 @@
 //! the network's header rules, and the best chain among them (most work).
 //!
 //! Headers are checked for linkage, proof of work, difficulty (Bitcoin's
-//! adjustment every 2016 blocks, and a fork's reset) and the median time
-//! past, but not against the clock. Kept compactly, since there are close to
+//! adjustment every 2016 blocks, a fork's reset, and after it ECX mainnet's
+//! dampened adjustment every 288 blocks) and the median time past, but not
+//! against the clock. Kept compactly, since there are close to
 //! a million: about 100 bytes each.
 
 use std::collections::HashMap;
@@ -18,6 +19,10 @@ use crate::params::Params;
 
 /// Bitcoin's difficulty adjustment interval
 const RETARGET_INTERVAL: u32 = 2016;
+/// ECX mainnet's interval from its fork on
+const DAMPENED_INTERVAL: u32 = 288;
+/// Bitcoin's (and ECX's) block interval, in seconds
+const TARGET_SPACING: i64 = 600;
 /// Blocks in the median time past (BIP113)
 const MEDIAN_TIME_SPAN: usize = 11;
 
@@ -184,20 +189,34 @@ impl Chain {
     }
 
     /// The difficulty a child of `parent` must have, if the network has
-    /// difficulty rules (Bitcoin Core's `GetNextWorkRequired`, mainnet).
+    /// difficulty rules (Bitcoin Core's `GetNextWorkRequired`, mainnet, as
+    /// ECX's build has it).
     fn required_bits(&self, parent: u32) -> Option<CompactTarget> {
         if !self.params.retarget {
             return None;
         }
         let last = &self.entries[parent as usize];
         let height = last.height + 1;
-        if !height.is_multiple_of(RETARGET_INTERVAL) {
+        let reset = self.params.difficulty_reset;
+        let dampened = self.params.dampened_retarget && reset.is_some_and(|reset| height >= reset.height);
+        let interval = if dampened { DAMPENED_INTERVAL } else { RETARGET_INTERVAL };
+        if !height.is_multiple_of(interval) {
             return Some(last.bits);
         }
-        if let Some(reset) = self.params.difficulty_reset
+        if let Some(reset) = reset
             && reset.height == height
         {
             return Some(reset.bits);
+        }
+        if let Some(reset) = reset
+            && dampened
+        {
+            // Each window starts at the previous one's last block (the
+            // timewarp fix), but not before the fork
+            let first_height = (height - interval - 1).max(reset.height);
+            let first = &self.entries[self.ancestor(parent, first_height) as usize];
+            let timespan = i64::from(last.time) - i64::from(first.time);
+            return Some(dampened_next_bits(last.bits, timespan, self.pow_params.max_attainable_target));
         }
         let first = &self.entries[self.ancestor(parent, height - RETARGET_INTERVAL) as usize];
         let timespan = (i64::from(last.time) - i64::from(first.time)).max(0) as u64;
@@ -277,11 +296,51 @@ impl Chain {
     }
 }
 
+/// ECX mainnet's adjustment, after its fork (`CalculateNextWorkRequired`
+/// in ECX's `pow.cpp`): with T the 288 blocks' expected time and the measured
+/// time held within T/4 and 4T, the new target is old × (6T + measured) / 7T,
+/// at most the proof-of-work limit. Integer arithmetic as Core's.
+fn dampened_next_bits(last: CompactTarget, timespan: i64, limit: Target) -> CompactTarget {
+    const T: i64 = DAMPENED_INTERVAL as i64 * TARGET_SPACING;
+    let measured = timespan.clamp(T / 4, T * 4);
+    let target = mul_div(Target::from_compact(last).to_le_bytes(), (6 * T + measured) as u64, (7 * T) as u64);
+    Target::from_le_bytes(target).min(limit).to_compact_lossy()
+}
+
+/// `n` × `mul` / `div`, rounded down, for a 256-bit `n` (little-endian) whose
+/// product with `mul` stays below 2^256
+fn mul_div(n: [u8; 32], mul: u64, div: u64) -> [u8; 32] {
+    let limbs: [u64; 4] = std::array::from_fn(|i| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("8 bytes")));
+    // Multiply, limb by limb from the lowest, into five limbs
+    let mut product = [0u64; 5];
+    let mut carry = 0u128;
+    for (i, limb) in limbs.iter().enumerate() {
+        let wide = u128::from(*limb) * u128::from(mul) + carry;
+        product[i] = wide as u64;
+        carry = wide >> 64;
+    }
+    product[4] = carry as u64;
+    // Divide, from the highest limb
+    let mut quotient = [0u64; 5];
+    let mut rem = 0u128;
+    for i in (0..5).rev() {
+        let wide = (rem << 64) | u128::from(product[i]);
+        quotient[i] = (wide / u128::from(div)) as u64;
+        rem = wide % u128::from(div);
+    }
+    debug_assert_eq!(quotient[4], 0, "the result fits 256 bits");
+    let mut res = [0u8; 32];
+    for i in 0..4 {
+        res[i * 8..i * 8 + 8].copy_from_slice(&quotient[i].to_le_bytes());
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
-    use bitcoin::{CompactTarget, TxMerkleNode, block::Version, hashes::Hash as _};
+    use bitcoin::{CompactTarget, Target, TxMerkleNode, block::Version, hashes::Hash as _};
 
-    use super::{AddHeaderError, Chain, Header};
+    use super::{AddHeaderError, Chain, Header, dampened_next_bits, mul_div};
     use crate::params::Params;
 
     /// A regtest-difficulty header on `prev`, mined
@@ -353,6 +412,103 @@ mod tests {
             old.nonce += 1;
         }
         assert!(matches!(chain.add_header(&old), Err(AddHeaderError::TimeTooOld(_))));
+    }
+
+    /// A header on `prev` with these bits and time, mined
+    fn mine_with(prev: &Header, bits: u32, time: u32) -> Header {
+        let mut header = Header {
+            version: Version::TWO,
+            prev_blockhash: prev.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time,
+            bits: CompactTarget::from_consensus(bits),
+            nonce: 0,
+        };
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        header
+    }
+
+    /// ECX mainnet's adjustment, against values from a separate reference of
+    /// ECX's `CalculateNextWorkRequired` (Python, big integers)
+    #[test]
+    fn dampened_retarget_as_ecx() {
+        let next = |bits: u32, timespan: i64| {
+            dampened_next_bits(CompactTarget::from_consensus(bits), timespan, Target::MAX_ATTAINABLE_MAINNET).to_consensus()
+        };
+        let t = 288 * 600;
+        // On time: unchanged
+        assert_eq!(next(0x1901a6e1, t), 0x1901a6e1);
+        // Twice as fast: 1/14 harder, not twice
+        assert_eq!(next(0x1901a6e1, t / 2), 0x190188ac);
+        // Held within T/4 and 4T, also for a negative timespan
+        assert_eq!(next(0x1901a6e1, t / 100), 0x19017992);
+        assert_eq!(next(0x1901a6e1, -5000), 0x19017992);
+        assert_eq!(next(0x1901a6e1, 10 * t), 0x19025c1c);
+        assert_eq!(next(0x1901a6e1, 3 * t), 0x19021fb3);
+        assert_eq!(next(0x1b0404cb, 123_456), 0x1b03dad3);
+        // Never easier than the limit
+        assert_eq!(next(0x1d00ffff, 4 * t), 0x1d00ffff);
+    }
+
+    #[test]
+    fn mul_div_is_exact() {
+        let mut n = [0u8; 32];
+        n[31] = 0x7f; // 2^255 - ...: the highest limb in use
+        n[0] = 9;
+        let res = mul_div(n, 1, 1);
+        assert_eq!(res, n);
+        let mut one = [0u8; 32];
+        one[0] = 100;
+        let mut expect = [0u8; 32];
+        expect[0] = 33; // 100 × 2 / 6, rounded down
+        assert_eq!(mul_div(one, 2, 6), expect);
+    }
+
+    /// The reset at the fork, then a retarget every 288 blocks, each window
+    /// starting at the previous one's last block, never before the fork
+    #[test]
+    fn dampened_windows() {
+        let reset_bits = 0x2000ffff;
+        let params = Params {
+            retarget: true,
+            difficulty_reset: Some(crate::params::DifficultyReset {
+                height: 288,
+                bits: CompactTarget::from_consensus(reset_bits),
+            }),
+            dampened_retarget: true,
+            ..Params::regtest()
+        };
+        let mut chain = Chain::new(params.clone());
+        let genesis = params.genesis();
+        // Block i at genesis + i seconds, and 100,000 s later from block 575
+        let time = |height: u32| genesis.time + height + if height >= 575 { 100_000 } else { 0 };
+        let mut prev = genesis;
+        let add = |chain: &mut Chain, prev: &mut Header, height: u32, bits: u32| {
+            let header = mine_with(prev, bits, time(height));
+            assert!(chain.add_header(&header).unwrap(), "height {height}");
+            *prev = header;
+        };
+        for height in 1..288 {
+            add(&mut chain, &mut prev, height, 0x207fffff);
+        }
+        // The fork block must have the reset's bits
+        let wrong = mine_with(&prev, 0x207fffff, time(288));
+        assert!(matches!(chain.add_header(&wrong), Err(AddHeaderError::BadDifficulty(_))));
+        add(&mut chain, &mut prev, 288, reset_bits);
+        for height in 289..576 {
+            add(&mut chain, &mut prev, height, reset_bits);
+        }
+        // 576: blocks 288 to 575, the jump included (287 + 100,000 s)
+        let wrong = mine_with(&prev, reset_bits, time(576));
+        assert!(matches!(chain.add_header(&wrong), Err(AddHeaderError::BadDifficulty(_))));
+        add(&mut chain, &mut prev, 576, 0x2000f0a6);
+        for height in 577..864 {
+            add(&mut chain, &mut prev, height, 0x2000f0a6);
+        }
+        // 864: blocks 575 to 863, after the jump (288 s, held to T/4)
+        add(&mut chain, &mut prev, 864, 0x2000d6dd);
     }
 
     /// Bitcoin's adjustment: target × actual / expected time, at most 4×
