@@ -4,10 +4,13 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Compare the light enforcer with a full bip300301_enforcer on ECX regtest.
 
-Runs an ECX regtest node (the betanet build), a full enforcer that mines on
-it, and the light enforcer following the node over P2P. Slot 83 is
-activated, takes deposits, and has one withdrawal bundle paid out and one
-expire; the parent chain reorganizes. Throughout, the light enforcer must
+Runs an ECX regtest node (ecash-com/bitcoin, release ecash-v1.2.0-core32.1),
+a full enforcer that mines on it (bip300301_enforcer `master`, with
+aggregated deposits numbered apart from the treasury, #696), and the light
+enforcer following the node over P2P. Slot 83 is activated, takes deposits
+(chained, and several beside the treasury in one block, which the full
+enforcer's miner consolidates), and has one withdrawal bundle paid out and
+one expire; the parent chain reorganizes. Throughout, the light enforcer must
 serve the chain up to the last block with more than --confirmations
 confirmations, and answer exactly as the full enforcer does for it.
 
@@ -37,7 +40,7 @@ from decimal import Decimal
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLOT = 83
-TREASURY = bytes([0xb7, 0x01, SLOT, 0x51])  # OP_NOP8 (betanet's OP_DRIVECHAIN) <83> OP_TRUE
+TREASURY = bytes([0xb7, 0x01, SLOT, 0x51])  # OP_NOP8 (ECX's OP_DRIVECHAIN) <83> OP_TRUE
 ECX_FEE = 10_000
 COIN = 100_000_000
 
@@ -163,7 +166,7 @@ class Test:
         self.spawn("enforcer", [enforcer_bin, f"--data-dir={self.tmpdir}/enforcer",
                                 f"--node-rpc-addr=127.0.0.1:{rpc}", "--node-rpc-user=u", "--node-rpc-pass=p",
                                 f"--node-zmq-addr-sequence=tcp://127.0.0.1:{zmq}",
-                                "--network-magic=eca5b134", "--op-drivechain=nop8",
+                                "--fork=ecash",
                                 f"--serve-grpc-addr=127.0.0.1:{self.full_port}", f"--serve-rpc-addr=127.0.0.1:{free_port()}",
                                 "--enable-mempool", "--enable-block-template-server",
                                 f"--coinbase-recipient={self.ecx.getnewaddress()}"])
@@ -200,9 +203,12 @@ class Test:
         sidechains = self.full("ValidatorService/GetSidechains").get("sidechains", [])
         assert [s["sidechainNumber"] for s in sidechains] == [SLOT], sidechains
 
-    def deposit(self, address, sats):
-        """A deposit (M5) of `sats` to `address`, mined"""
-        ctip = self.full("ValidatorService/GetCtip", {"sidechainNumber": SLOT}).get("ctip")
+    def deposit(self, address, sats, beside=False, mine=True):
+        """A deposit (M5) of `sats` to `address`: spending the treasury output
+        (chained), or `beside` it, its own treasury output (aggregated), for
+        the full enforcer's miner to consolidate. Mined unless `mine` is
+        false."""
+        ctip = None if beside else self.full("ValidatorService/GetCtip", {"sidechainNumber": SLOT}).get("ctip")
         old_value = int(ctip.get("value", 0)) if ctip else 0
         utxo = next(u for u in self.ecx.listunspent() if u["amount"] * COIN >= sats + ECX_FEE)
         inputs, prevtxs = [], []
@@ -216,7 +222,8 @@ class Test:
                    (int(utxo["amount"] * COIN) - sats - ECX_FEE, change)]
         signed = self.ecx.signrawtransactionwithwallet(serialize_tx(inputs, outputs).hex(), prevtxs)
         txid = self.ecx.sendrawtransaction(signed["hex"])
-        self.mine()
+        if mine:
+            self.mine()
         return txid
 
     def propose_bundle(self, payout_sats, fee_sats):
@@ -312,30 +319,41 @@ class Test:
         bundles = [e["withdrawalBundle"] for e in self.check() if "withdrawalBundle" in e]
         assert [(b["m6id"]["hex"], list(b["event"])) for b in bundles[2:]] == [(failed, ["submitted"]), (failed, ["failed"])], bundles
 
+        self.log("Two deposits beside the treasury in one block, consolidated by the miner")
+        beside = [self.deposit(f"beside-{i}", (i + 1) * COIN // 8, beside=True, mine=False) for i in range(2)]
+        self.mine()
+        self.mine(self.confirmations)
+        events = self.check()
+        deposits = [e["deposit"] for e in events if "deposit" in e]
+        # Numbered by deposit, apart from the treasury: 3 and 4, distinct
+        assert sorted((d["outpoint"]["txid"]["hex"], d["sequenceNumber"]) for d in deposits[-2:]) == \
+            sorted(zip(beside, ["3", "4"])), deposits[-2:]
+
         self.log("A deposit after the payout")
         self.deposit("after-the-payout", COIN // 4)
         self.mine(self.confirmations)
         events = self.check()
-        assert events[-1]["deposit"]["sequenceNumber"] == "4"
+        assert events[-1]["deposit"]["sequenceNumber"] == "5"
 
         self.log("A reorganization deeper than the confirmations, replacing a deposit's block")
         replaced_height = self.ecx.getblockcount() - self.confirmations - 2
         replaced = self.ecx.getblockhash(replaced_height)
         assert self.light("ValidatorService/GetChainTip")["blockHeaderInfo"]["height"] > replaced_height
         self.ecx.invalidateblock(replaced)
-        # Mined by the node, from its mempool, which has the deposit back
-        self.ecx.generatetoaddress(self.confirmations + 5, self.ecx.getnewaddress())
         tip = self.ecx.getbestblockhash()
         wait_until(lambda: self.full("ValidatorService/GetChainTip")["blockHeaderInfo"]["blockHash"]["hex"] == tip,
-                   what="the full enforcer's tip")
+                   what="the full enforcer's tip, back")
+        # Mined by the full enforcer from the node's mempool, which has the
+        # deposit back (the node's own miner wouldn't consolidate deposits)
+        self.mine(self.confirmations + 5)
         events = self.check()
-        # The node mines the deposit again, unless its input is immature on
-        # the new branch
-        remined = "deposit" in events[-1]
+        # Deposits are numbered by count, so the next is the number of those
+        # on the new branch (with the replaced one, if it was mined again)
+        on_branch = sum("deposit" in e for e in events)
         self.deposit("after-the-reorg", COIN // 4)
         self.mine(self.confirmations)
         events = self.check()
-        assert events[-1]["deposit"]["sequenceNumber"] == ("5" if remined else "4"), events[-1]
+        assert events[-1]["deposit"]["sequenceNumber"] == str(on_branch), events[-1]
 
         self.log("Restarted, it carries on from what it saved")
         light = self.procs.pop()

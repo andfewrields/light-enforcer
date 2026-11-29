@@ -51,8 +51,16 @@ pub struct ScannedBlock {
     pub state: Option<SlotState>,
 }
 
+/// The version of the slot's rules a scan follows: 1 for aggregated deposits,
+/// as bip300301_enforcer's `master` has them (0, the default, before). A scan
+/// under other rules is done again.
+const RULES_VERSION: u32 = 1;
+
 #[derive(Default, Deserialize, Serialize)]
 struct Scanned {
+    /// The rules it was scanned under (`RULES_VERSION`)
+    #[serde(default)]
+    rules_version: u32,
     network: String,
     slot: u8,
     scan_start_height: u32,
@@ -89,6 +97,7 @@ impl Scanner {
     pub fn load(node: Arc<Node>, rules: Rules, start_height: u32, confirmations: u32, datadir: &Path) -> Self {
         let path = datadir.join("scan.json");
         let fresh = Scanned {
+            rules_version: RULES_VERSION,
             network: node.params.name.to_owned(),
             slot: rules.slot,
             scan_start_height: start_height,
@@ -98,14 +107,14 @@ impl Scanner {
         let scanned = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Scanned>(&bytes) {
                 Ok(stored)
-                    if (stored.network.as_str(), stored.slot, stored.scan_start_height, stored.assume_active)
-                        == (fresh.network.as_str(), fresh.slot, fresh.scan_start_height, fresh.assume_active) =>
+                    if (stored.rules_version, stored.network.as_str(), stored.slot, stored.scan_start_height, stored.assume_active)
+                        == (fresh.rules_version, fresh.network.as_str(), fresh.slot, fresh.scan_start_height, fresh.assume_active) =>
                 {
                     tracing::info!(blocks = stored.blocks.len(), "Loaded scanned blocks");
                     stored
                 }
                 Ok(_) => {
-                    tracing::info!("Scanning again: the stored scan is for another network, slot, start height or --assume-slot-active");
+                    tracing::info!("Scanning again: the stored scan is for other rules, network, slot, start height or --assume-slot-active");
                     fresh
                 }
                 Err(err) => {

@@ -13,13 +13,15 @@ Normally that takes a full ECX node (hundreds of GB) plus
 
 `light-enforcer` replaces both with one small program. It:
 
-1. **connects to ECX betanet** by itself, finding peers through betanet's
-   DNS seeds;
+1. **connects to ECX** by itself (`--network mainnet`, or betanet), finding
+   peers through its DNS seeds;
 2. **downloads all the headers** (about 80 MB), checking proof of work and
-   difficulty, and follows the chain with the most work;
-3. **downloads the blocks from height 967,680** (betanet's fork from Bitcoin)
-   on, **keeps only what concerns slot 83** (its activation, deposits and
-   withdrawal bundles) and discards everything else;
+   difficulty (Bitcoin's adjustment, the reset at ECX's fork and, on
+   mainnet, its dampened adjustment every 288 blocks after it), and follows
+   the chain with the most work;
+3. **downloads the blocks from ECX's fork from Bitcoin** (mainnet: height
+   973,728) on, **keeps only what concerns slot 83** (its activation,
+   deposits and withdrawal bundles) and discards everything else;
 4. **serves the chain up to its tip**, as a full enforcer does, trusting
    its blocks as fully valid.
 
@@ -78,15 +80,23 @@ nothing else (but don't run both on the same machine on the same port).
 | `--connect host:port` | DNS seeds | follow only these ECX nodes (repeatable), e.g. your own |
 | `--max-peers` | 8 | peers to keep when finding them |
 | `--serve-addr` | `127.0.0.1:50051` | where SideBoost reaches it |
-| `--data-dir` | `~/.light-enforcer/betanet` | where it keeps headers and scan results |
-| `--scan-start-height` | 967,680 | first block downloaded |
-| `--network` | `betanet` | or `regtest`, for tests |
+| `--data-dir` | `~/.light-enforcer/<network>` | where it keeps headers and scan results |
+| `--scan-start-height` | the network's fork | first block downloaded (mainnet 973,728, betanet 967,680) |
+| `--network` | `betanet` | `mainnet` (see "Status" below), or `regtest`, for tests |
 | `--assume-slot-active` | off | report deposits to slot 83 before it is active (see below) |
 
 More detail in the logs with `RUST_LOG=debug`. The defaults for the start
 height, the confirmations and the slot are constants in
 [`src/params.rs`](src/params.rs) (`SCAN_START_HEIGHT`,
 `DEFAULT_CONFIRMATIONS`, `SIDEBOOST_SLOT`).
+
+## Status
+
+ECX mainnet support is new: the difficulty rules are tested against a
+reference of ECX's code, and the BIP300 rules follow bip300301_enforcer's
+`master` (aggregated deposits, #696), but neither has yet been checked
+against real mainnet headers or against a full enforcer at `master` (see
+"Tests"). Until then the default network stays betanet.
 
 ## What to know
 
@@ -132,18 +142,33 @@ redone when the option is switched.
 
 | File | |
 |---|---|
-| [`src/params.rs`](src/params.rs) | networks (betanet, regtest) and the settings |
+| [`src/params.rs`](src/params.rs) | networks (mainnet, betanet, regtest) and the settings |
 | [`src/chain.rs`](src/chain.rs) | header chain: checks, most-work chain |
 | [`src/p2p.rs`](src/p2p.rs), [`src/node.rs`](src/node.rs) | peers, header sync, block downloads |
 | [`src/bip300.rs`](src/bip300.rs) | BIP300 for one slot: its events in a block |
 | [`src/scanner.rs`](src/scanner.rs) | scans the trusted chain, handles reorgs, saves results |
 | [`src/server.rs`](src/server.rs) | the API SideBoost calls |
 
-For slot 83 it follows the enforcer's rules: proposals and activation (M1,
-M2; before activation, treasury outputs are ordinary outputs), deposits
-(M5) and payouts (M6), each a new treasury output with the next sequence
-number, bundles proposed (M3), and bundles that expire. Bundle votes (M4)
-aren't counted, since a payout is seen when it happens.
+For slot 83 it follows the enforcer's rules (`master`, after #696):
+proposals and activation (M1, M2; before activation, treasury outputs are
+ordinary outputs), bundles proposed (M3) and bundles that expire, and the
+treasury, with aggregated deposits:
+
+- A deposit (M5) needn't spend the treasury output. If it does, or there is
+  none yet, its output is the new treasury output; otherwise its own
+  treasury output waits for a transaction of the same block that spends it
+  with the treasury output into one (a consolidation, which is no deposit).
+  A deposit is what its output adds to the treasury outputs it spends.
+- A payout (M6) spends the treasury output and maybe deposits of its block;
+  its M6ID is over all the treasury it spends.
+- Deposits are numbered in their own sequence, payouts by the treasury
+  outputs so far, as `master` numbers them (SideBoost no longer uses either:
+  it numbers deposits itself).
+
+Bundle votes (M4) aren't counted, since a payout is seen when it happens.
+Rules that only make blocks invalid (one M1 and one M3 per block, a deposit
+left unconsolidated) aren't enforced: blocks are assumed valid. Saved scans
+under the earlier rules are redone.
 
 It serves three calls, in the JSON form of the Connect protocol as
 SideBoost's client makes them (POST `/cusf.mainchain.v1.<Service>/<Method>`):
@@ -159,9 +184,11 @@ tests/compare_with_enforcer.py
 
 The second starts an ECX regtest node, a full `bip300301_enforcer` that
 mines on it, and the light enforcer, then checks that both answer the same
-through slot 83's activation, deposits, a bundle paid out, one expiring, a
-reorganization and a restart. It needs the ECX and enforcer builds, from
-`ECX_BITCOIND` and `BIP300301_ENFORCER` or next to this repository.
+through slot 83's activation, deposits (chained, and two beside the treasury
+in one block), a bundle paid out, one expiring, a reorganization and a
+restart. It needs the ECX build (release `ecash-v1.2.0-core32.1`) and the
+enforcer's (`master`), from `ECX_BITCOIND` and `BIP300301_ENFORCER` or next
+to this repository.
 
 ## License
 

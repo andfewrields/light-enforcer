@@ -5,10 +5,11 @@
 //! BIP300 for a single sidechain slot: the slot's events in a block, and its
 //! state after it.
 //!
-//! This follows bip300301_enforcer's `connect_block` for the one slot, so
-//! that the events (deposits, and withdrawal bundles submitted, failed or
-//! paid out, with the treasury's sequence numbers) are the ones a full
-//! enforcer reports for it. Blocks are assumed valid, so what a full
+//! This follows bip300301_enforcer's `connect_block` for the one slot (its
+//! `master` after #696: aggregated deposits, numbered apart from the
+//! treasury), so that the events (deposits, and withdrawal bundles
+//! submitted, failed or paid out, with their sequence numbers) are the ones a
+//! full enforcer reports for it. Blocks are assumed valid, so what a full
 //! enforcer would reject a block for is only logged. Everything about other
 //! slots is discarded; that is what makes this light: proposals and
 //! activations of the slot are followed (M1, M2), bundles are seen proposed
@@ -73,10 +74,13 @@ pub struct PendingBundle {
 pub struct SlotState {
     /// Whether a sidechain is active in the slot
     pub active: bool,
-    /// The treasury output
+    /// The treasury output (the consolidated one)
     pub ctip: Option<Ctip>,
-    /// Treasury outputs so far: the next one's sequence number
+    /// Treasury outputs so far: the next payout's sequence number
     pub treasury_count: u64,
+    /// Deposits so far: the next one's sequence number
+    #[serde(default)]
+    pub deposit_count: u64,
     /// Bundles waiting for votes, oldest first
     pub pending: Vec<PendingBundle>,
     /// Proposals for the slot, oldest first
@@ -303,27 +307,146 @@ pub fn connect_block(rules: &Rules, height: u32, block: &Block, mut state: SlotS
 
     // Treasury moves: only once the slot is active, since before that its
     // OP_DRIVECHAIN outputs are ordinary ones (unless assumed active)
-    if state.active || rules.assume_active {
+    if state.active {
+        let mut unconsolidated = Vec::new();
         for tx in &block.txdata[1..] {
-            if let Some(event) = connect_tx(rules, &block_hash, tx, &mut state) {
-                events.push(event);
-            }
+            events.extend(connect_tx(&block_hash, rules, tx, &mut state, &mut unconsolidated));
+        }
+        if !unconsolidated.is_empty() {
+            tracing::warn!(%block_hash, "Deposits left unconsolidated");
+        }
+    } else if rules.assume_active {
+        for tx in &block.txdata[1..] {
+            events.extend(connect_tx_assumed_active(&block_hash, rules, tx, &mut state));
         }
     }
     (events, state)
 }
 
-/// A transaction's deposit (M5) or payout (M6), if it moves the treasury
+/// A transaction's deposit (M5) or payout (M6), if it moves the treasury,
+/// with aggregated deposits: a deposit needn't spend the treasury output. If
+/// it doesn't, and there is one, its own treasury output waits
+/// (`unconsolidated`) for a transaction of the same block that spends both
+/// into one: a consolidation (or a payout). The treasury output is replaced
+/// by an output of a transaction spending it, or by a first deposit's.
 fn connect_tx(
-    rules: &Rules,
     block_hash: &bitcoin::BlockHash,
+    rules: &Rules,
+    tx: &Transaction,
+    state: &mut SlotState,
+    unconsolidated: &mut Vec<Ctip>,
+) -> Option<Event> {
+    let txid: Txid = tx.compute_txid();
+    let spends = |outpoint: &OutPoint| tx.input.iter().any(|input| input.previous_output == *outpoint);
+    let spends_treasury = state.ctip.as_ref().is_some_and(|ctip| spends(&ctip.outpoint));
+    let spent_deposits: Vec<Ctip> = unconsolidated.iter().filter(|ctip| spends(&ctip.outpoint)).cloned().collect();
+    let mut treasury_outputs = tx
+        .output
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| is_treasury(&output.script_pubkey, rules));
+    let Some((vout, output)) = treasury_outputs.next() else {
+        if spends_treasury || !spent_deposits.is_empty() {
+            tracing::warn!(%block_hash, %txid, "Treasury spent without a new treasury output");
+        }
+        return None;
+    };
+    if treasury_outputs.next().is_some() {
+        tracing::warn!(%block_hash, %txid, "Several treasury outputs");
+        return None;
+    }
+    let new = Ctip {
+        outpoint: OutPoint {
+            txid,
+            vout: vout as u32,
+        },
+        value: output.value.to_sat(),
+    };
+    let value_in = state.ctip.as_ref().filter(|_| spends_treasury).map_or(0, |ctip| ctip.value)
+        + spent_deposits.iter().map(|ctip| ctip.value).sum::<u64>();
+    let had_treasury = state.ctip.is_some();
+    let event = match new.value.cmp(&value_in) {
+        std::cmp::Ordering::Less => {
+            // M6: spends the treasury output, and maybe deposits of the
+            // block, nothing else, with the new treasury output first
+            let only_treasury_inputs = tx.input.iter().all(|input| {
+                state.ctip.as_ref().is_some_and(|ctip| ctip.outpoint == input.previous_output)
+                    || spent_deposits.iter().any(|ctip| ctip.outpoint == input.previous_output)
+            });
+            if !spends_treasury || !only_treasury_inputs || vout != 0 {
+                tracing::warn!(%block_hash, %txid, "Malformed bundle payout");
+                return None;
+            }
+            let Some(m6id) = compute_m6id(tx, value_in) else {
+                tracing::warn!(%block_hash, %txid, "Bundle payout pays out more than the treasury");
+                return None;
+            };
+            match state.pending.iter().position(|bundle| bundle.m6id == m6id) {
+                Some(pos) => {
+                    state.pending.remove(pos);
+                }
+                None => {
+                    tracing::warn!(%block_hash, %txid, m6id = hex::encode(m6id), "Payout of a bundle that isn't pending")
+                }
+            }
+            let sequence = state.treasury_count;
+            state.ctip = Some(new.clone());
+            state.treasury_count += 1;
+            Some(Event::BundleSucceeded {
+                m6id,
+                sequence,
+                transaction: bitcoin::consensus::serialize(tx),
+            })
+        }
+        std::cmp::Ordering::Equal if spent_deposits.is_empty() => {
+            tracing::warn!(%block_hash, %txid, "Treasury output of unchanged value");
+            return None;
+        }
+        ordering => {
+            // M5 if it adds value, else a consolidation of deposits
+            let deposit = if ordering == std::cmp::Ordering::Greater {
+                // The address follows the treasury output
+                let Some(address) = tx.output.get(vout + 1).and_then(deposit_address) else {
+                    tracing::warn!(%block_hash, %txid, "Deposit without an address");
+                    return None;
+                };
+                let sequence = state.deposit_count;
+                state.deposit_count += 1;
+                Some(Event::Deposit {
+                    sequence,
+                    outpoint: new.outpoint,
+                    address,
+                    value: new.value - value_in,
+                })
+            } else {
+                None
+            };
+            if spends_treasury || !had_treasury {
+                state.ctip = Some(new.clone());
+                state.treasury_count += 1;
+            }
+            deposit
+        }
+    };
+    unconsolidated.retain(|ctip| !spent_deposits.contains(ctip));
+    if !spends_treasury && had_treasury && !matches!(event, Some(Event::BundleSucceeded { .. })) {
+        unconsolidated.push(new);
+    }
+    event
+}
+
+/// A transaction's deposit before the slot is active, assumed active
+/// (`--assume-slot-active`): nothing guards the treasury output then, so it
+/// may be swept, or not spent by the next deposit, and no payout can come
+/// out of it. A deposit is what a new treasury output adds to the one it
+/// spends (all its value if it spends none).
+fn connect_tx_assumed_active(
+    block_hash: &bitcoin::BlockHash,
+    rules: &Rules,
     tx: &Transaction,
     state: &mut SlotState,
 ) -> Option<Event> {
     let txid: Txid = tx.compute_txid();
-    // Before activation, assumed active: nothing guards the treasury, so its
-    // outputs may be swept, or not spent by the next deposit
-    let assumed = rules.assume_active && !state.active;
     let mut treasury_outputs = tx
         .output
         .iter()
@@ -334,11 +457,9 @@ fn connect_tx(
         .as_ref()
         .is_some_and(|ctip| tx.input.iter().any(|input| input.previous_output == ctip.outpoint));
     let Some((vout, new_ctip)) = treasury_outputs.next() else {
-        if spends_ctip && assumed {
+        if spends_ctip {
             tracing::info!(%block_hash, %txid, "Treasury swept, as the slot isn't active");
             state.ctip = None;
-        } else if spends_ctip {
-            tracing::warn!(%block_hash, %txid, "Treasury spent without a new treasury output");
         }
         return None;
     };
@@ -348,22 +469,14 @@ fn connect_tx(
     }
     let old_value = match &state.ctip {
         Some(ctip) if spends_ctip => ctip.value,
-        // A deposit of all its value, beside the unguarded treasury
-        Some(_) if assumed => 0,
-        Some(_) => {
-            tracing::warn!(%block_hash, %txid, "New treasury output without spending the old one");
-            return None;
-        }
-        None => 0,
+        _ => 0,
     };
     let new_value = new_ctip.value.to_sat();
     let outpoint = OutPoint {
         txid,
         vout: vout as u32,
     };
-    let sequence = state.treasury_count;
-    if assumed && new_value <= old_value {
-        // No payout can come out of an inactive slot: the treasury just moved
+    if new_value <= old_value {
         tracing::info!(%block_hash, %txid, "Treasury moved without a deposit, as the slot isn't active");
         state.ctip = Some(Ctip {
             outpoint,
@@ -371,50 +484,22 @@ fn connect_tx(
         });
         return None;
     }
-    let event = if new_value > old_value {
-        // M5: the address follows the treasury output
-        let Some(address) = tx.output.get(vout + 1).and_then(deposit_address) else {
-            tracing::warn!(%block_hash, %txid, "Deposit without an address");
-            return None;
-        };
-        Event::Deposit {
-            sequence,
-            outpoint,
-            address,
-            value: new_value - old_value,
-        }
-    } else if new_value < old_value {
-        // M6
-        if tx.input.len() != 1 || vout != 0 {
-            tracing::warn!(%block_hash, %txid, "Malformed bundle payout");
-            return None;
-        }
-        let Some(m6id) = compute_m6id(tx, old_value) else {
-            tracing::warn!(%block_hash, %txid, "Bundle payout pays out more than the treasury");
-            return None;
-        };
-        match state.pending.iter().position(|bundle| bundle.m6id == m6id) {
-            Some(pos) => {
-                state.pending.remove(pos);
-            }
-            None => {
-                tracing::warn!(%block_hash, %txid, m6id = hex::encode(m6id), "Payout of a bundle that isn't pending")
-            }
-        }
-        Event::BundleSucceeded {
-            m6id,
-            sequence,
-            transaction: bitcoin::consensus::serialize(tx),
-        }
-    } else {
-        tracing::warn!(%block_hash, %txid, "Treasury output of unchanged value");
+    let Some(address) = tx.output.get(vout + 1).and_then(deposit_address) else {
+        tracing::warn!(%block_hash, %txid, "Deposit without an address");
         return None;
+    };
+    let event = Event::Deposit {
+        sequence: state.deposit_count,
+        outpoint,
+        address,
+        value: new_value - old_value,
     };
     state.ctip = Some(Ctip {
         outpoint,
         value: new_value,
     });
     state.treasury_count += 1;
+    state.deposit_count += 1;
     Some(event)
 }
 
@@ -647,68 +732,102 @@ mod tests {
         let real = tx(vec![outpoint(4)], vec![treasury(2000), op_return(b"e".to_vec())]);
         let (events, state) = connect_block(&ASSUMED, 11, &block(vec![], vec![real]), state);
         assert!(matches!(events[..], [Event::Deposit { sequence: 3, value: 2000, .. }]));
-        // And from then on the slot's rules are the full enforcer's
+        // And from then on the slot's rules are the full enforcer's: a
+        // deposit beside the treasury output waits for consolidation
         let beside = tx(vec![outpoint(5)], vec![treasury(3000), op_return(b"f".to_vec())]);
-        let (events, _) = connect_block(&ASSUMED, 12, &block(vec![], vec![beside]), state);
-        assert!(events.is_empty());
+        let consolidation = tx(
+            vec![state.ctip.clone().unwrap().outpoint, at(&beside, 0)],
+            vec![treasury(5000)],
+        );
+        let (events, state) = connect_block(&ASSUMED, 12, &block(vec![], vec![beside, consolidation]), state);
+        assert!(matches!(events[..], [Event::Deposit { sequence: 4, value: 3000, .. }]));
+        assert_eq!(state.ctip.as_ref().unwrap().value, 5000);
     }
 
+    fn at(tx: &Transaction, vout: u32) -> OutPoint {
+        OutPoint {
+            txid: tx.compute_txid(),
+            vout,
+        }
+    }
+
+    /// Aggregated deposits, as bip300301_enforcer's `master` has them
     #[test]
     fn deposits_and_bundles() {
         let state = activated();
 
-        // Deposits, with sequence numbers
+        // The first deposit is the treasury output
         let first = tx(
             vec![outpoint(1)],
             vec![treasury(1000), op_return(b"addr".to_vec()), payout(5)],
         );
         let (events, state) = connect_block(&RULES, 7, &block(vec![], vec![first.clone()]), state);
-        let first_ctip = OutPoint {
-            txid: first.compute_txid(),
-            vout: 0,
-        };
         assert_eq!(
             events,
             vec![Event::Deposit {
                 sequence: 0,
-                outpoint: first_ctip,
+                outpoint: at(&first, 0),
                 address: b"addr".to_vec(),
                 value: 1000
             }]
         );
-        // Without spending the treasury, or without an address, it's no deposit
-        let unspent = tx(vec![outpoint(2)], vec![treasury(3000), op_return(b"x".to_vec())]);
-        let no_address = tx(vec![first_ctip], vec![treasury(3000)]);
-        let second = tx(
-            vec![outpoint(2), first_ctip],
-            vec![payout(1), treasury(1500), op_return(b"b".to_vec())],
-        );
+        assert_eq!(state.ctip, Some(super::Ctip { outpoint: at(&first, 0), value: 1000 }));
+        assert_eq!((state.treasury_count, state.deposit_count), (1, 1));
+
+        // Two deposits beside it, each its own treasury output and number,
+        // and their consolidation with it, which is no deposit
+        let a = tx(vec![outpoint(2)], vec![treasury(3000), op_return(b"a".to_vec())]);
+        let b = tx(vec![outpoint(3)], vec![payout(1), treasury(700), op_return(b"b".to_vec())]);
+        let consolidation = tx(vec![at(&first, 0), at(&a, 0), at(&b, 1)], vec![treasury(4700)]);
         let (events, state) = connect_block(
             &RULES,
             8,
-            &block(vec![], vec![unspent, no_address, second.clone()]),
+            &block(vec![], vec![a.clone(), b.clone(), consolidation.clone()]),
             state,
         );
         assert_eq!(
             events,
-            vec![Event::Deposit {
-                sequence: 1,
-                outpoint: OutPoint {
-                    txid: second.compute_txid(),
-                    vout: 1
+            vec![
+                Event::Deposit {
+                    sequence: 1,
+                    outpoint: at(&a, 0),
+                    address: b"a".to_vec(),
+                    value: 3000
                 },
-                address: b"b".to_vec(),
-                value: 500
-            }]
+                Event::Deposit {
+                    sequence: 2,
+                    outpoint: at(&b, 1),
+                    address: b"b".to_vec(),
+                    value: 700
+                },
+            ]
         );
+        assert_eq!(state.ctip, Some(super::Ctip { outpoint: at(&consolidation, 0), value: 4700 }));
+        assert_eq!((state.treasury_count, state.deposit_count), (2, 3));
 
-        // A bundle paying 1,000 sats with a 100-sat fee, proposed
-        let ctip = state.ctip.clone().unwrap().outpoint;
-        let m6 = tx(vec![ctip], vec![treasury(400), payout(1000)]);
-        let m6id = compute_m6id(&m6, 1500).unwrap();
+        // A deposit spending the treasury output replaces it at once; one
+        // without an address is none
+        let no_address = tx(vec![at(&consolidation, 0)], vec![treasury(9000)]);
+        let (events, state) = connect_block(&RULES, 9, &block(vec![], vec![no_address]), state);
+        assert!(events.is_empty());
+        let chained = tx(
+            vec![outpoint(4), at(&consolidation, 0)],
+            vec![payout(1), treasury(5200), op_return(b"c".to_vec())],
+        );
+        let (events, state) = connect_block(&RULES, 9, &block(vec![], vec![chained.clone()]), state);
+        assert!(matches!(events[..], [Event::Deposit { sequence: 3, value: 500, .. }]));
+        assert_eq!(state.ctip.as_ref().unwrap().outpoint, at(&chained, 1));
+        assert_eq!((state.treasury_count, state.deposit_count), (3, 4));
+
+        // A bundle paying 1,000 sats with a 200-sat fee, paid out from the
+        // treasury and a deposit of the same block, proposed: its M6ID is
+        // over all the treasury it spends
+        let d = tx(vec![outpoint(5)], vec![treasury(300), op_return(b"d".to_vec())]);
+        let m6 = tx(vec![at(&chained, 1), at(&d, 0)], vec![treasury(4300), payout(1000)]);
+        let m6id = compute_m6id(&m6, 5500).unwrap();
         let other_m6id = [7; 32];
         let m3 = |m6id: [u8; 32]| message(M3_TAG, SLOT, &m6id);
-        let (events, state) = connect_block(&RULES, 9, &block(vec![m3(m6id), m3(other_m6id)], vec![]), state);
+        let (events, state) = connect_block(&RULES, 10, &block(vec![m3(m6id), m3(other_m6id)], vec![]), state);
         assert_eq!(
             events,
             vec![
@@ -717,29 +836,45 @@ mod tests {
             ]
         );
         // Proposed again, it's ignored
-        let (events, state) = connect_block(&RULES, 10, &block(vec![m3(m6id)], vec![]), state);
+        let (events, state) = connect_block(&RULES, 11, &block(vec![m3(m6id)], vec![]), state);
         assert!(events.is_empty());
         assert_eq!(state.pending.len(), 2);
 
-        // Paid out
-        let (events, state) = connect_block(&RULES, 11, &block(vec![], vec![m6.clone()]), state);
+        // Paid out: the deposit, then the payout, numbered by the treasury
+        let (events, state) = connect_block(&RULES, 12, &block(vec![], vec![d.clone(), m6.clone()]), state);
         assert_eq!(
             events,
-            vec![Event::BundleSucceeded {
-                m6id,
-                sequence: 2,
-                transaction: bitcoin::consensus::serialize(&m6)
-            }]
+            vec![
+                Event::Deposit {
+                    sequence: 4,
+                    outpoint: at(&d, 0),
+                    address: b"d".to_vec(),
+                    value: 300
+                },
+                Event::BundleSucceeded {
+                    m6id,
+                    sequence: 3,
+                    transaction: bitcoin::consensus::serialize(&m6)
+                },
+            ]
         );
-        assert_eq!(state.ctip.as_ref().unwrap().value, 400);
-        assert_eq!(state.treasury_count, 3);
+        assert_eq!(state.ctip, Some(super::Ctip { outpoint: at(&m6, 0), value: 4300 }));
+        assert_eq!((state.treasury_count, state.deposit_count), (4, 5));
+        assert_eq!(state.pending.len(), 1);
 
         // The other expires after 10 blocks
-        let (events, state) = connect_block(&RULES, 19, &block(vec![], vec![]), state);
-        assert!(events.is_empty());
         let (events, state) = connect_block(&RULES, 20, &block(vec![], vec![]), state);
+        assert!(events.is_empty());
+        let (events, state) = connect_block(&RULES, 21, &block(vec![], vec![]), state);
         assert_eq!(events, vec![Event::BundleFailed { m6id: other_m6id }]);
         assert!(state.pending.is_empty());
+
+        // A block leaving a deposit unconsolidated (invalid, so only logged):
+        // the deposit is reported, the treasury output stays
+        let e = tx(vec![outpoint(6)], vec![treasury(50), op_return(b"e".to_vec())]);
+        let (events, state) = connect_block(&RULES, 22, &block(vec![], vec![e]), state);
+        assert!(matches!(events[..], [Event::Deposit { sequence: 5, value: 50, .. }]));
+        assert_eq!(state.ctip.as_ref().unwrap().outpoint, at(&m6, 0));
     }
 
     /// The txid of the payout blinded: no inputs, and the fee in place of
