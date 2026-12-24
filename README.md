@@ -121,25 +121,29 @@ commitment lacks the coinbase's witness reserved value.
 
 To try SideBoost with real ECX deposits before slot 83 is active, this
 reports the slot's deposits as if it were. Off by default; it changes
-nothing about which ECX blocks it follows. Know what it means:
+nothing about which ECX blocks it follows. A full bip300301_enforcer built
+from the `assume-slot-active` branch (on v1.1.0) has the same option
+(`--assume-slot-active=83`, hidden) and reports the same deposits, so
+SideBoost nodes on either agree. Know what it means:
 
-- **Every SideBoost node of the network must use it.** A node behind a full
-  enforcer (or a light one without it) sees none of these deposits, and
+- **Every SideBoost node of the network must use it** (on either enforcer).
+  A node behind an enforcer without it sees none of these deposits, and
   stops at the first block crediting one (`bad-deposit-unconfirmed`).
 - **The coins can't come back.** Before activation the treasury output
   (`OP_DRIVECHAIN <83> OP_TRUE`) is anyone-can-spend on ECX, so deposit tiny
   amounts. ECX rejects bundles for an inactive slot, so withdrawals never
   pay out; after activation, nothing deposited before is in the treasury.
-- **Its sequence numbers stay ahead of a full enforcer's** after activation
-  (by the deposits before), so a SideBoost chain credited this way only
-  works with it for good, or is dropped at activation.
+  So a SideBoost chain credited this way is for testing only, and is
+  dropped at activation.
 
-Before activation, a deposit is the slot's new treasury output, worth its
-value minus that of the treasury output it spends (if any); a treasury spent
-without a new one (swept) starts again from nothing, and a smaller one isn't
-a deposit. At activation the treasury starts again, as a full enforcer's
-does, and from then on the slot's rules are the full enforcer's. The scan is
-redone when the option is switched.
+Before activation, a deposit is a transaction's only treasury output for the
+slot, worth at least 1 sat and followed by a deposit address (`OP_RETURN`),
+and it deposits that output's value. Only reported: what the transaction
+spends doesn't matter (one spending an earlier deposit's output counts all
+its value, so make each deposit its own output), and a later sweep doesn't
+take it back. These deposits are unnumbered (0). At activation the slot's
+rules become the full enforcer's, and its deposits are numbered from 0, as
+without the option. The scan is redone when the option is switched.
 
 ## How it works
 

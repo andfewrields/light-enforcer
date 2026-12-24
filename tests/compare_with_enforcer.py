@@ -172,7 +172,18 @@ class Test:
                                 f"--coinbase-recipient={self.ecx.getnewaddress()}"])
         wait_until(lambda: self.full("ValidatorService/GetChainTip"), what="the full enforcer")
         # Assuming the slot active: the same, but for deposits before
-        # activation (started first, as the plain one is restarted below)
+        # activation, a full enforcer (only validating) and a light one
+        # (started first, as the plain one is restarted below)
+        self.assumed_full_port = free_port()
+        os.makedirs(os.path.join(self.tmpdir, "assumed-full"), exist_ok=True)
+        self.spawn("assumed-full", [enforcer_bin, f"--data-dir={self.tmpdir}/assumed-full",
+                                    f"--node-rpc-addr=127.0.0.1:{rpc}", "--node-rpc-user=u", "--node-rpc-pass=p",
+                                    f"--node-zmq-addr-sequence=tcp://127.0.0.1:{zmq}",
+                                    "--fork=ecash", f"--assume-slot-active={SLOT}",
+                                    f"--serve-grpc-addr=127.0.0.1:{self.assumed_full_port}",
+                                    f"--serve-rpc-addr=127.0.0.1:{free_port()}"])
+        wait_until(lambda: self.call(self.assumed_full_port, "ValidatorService/GetChainTip"),
+                   what="the assumed-active full enforcer")
         self.assumed_port = free_port()
         os.makedirs(os.path.join(self.tmpdir, "assumed"), exist_ok=True)
         self.spawn("assumed", [light_bin, "--network=regtest", f"--connect=127.0.0.1:{p2p}",
@@ -203,12 +214,15 @@ class Test:
         sidechains = self.full("ValidatorService/GetSidechains").get("sidechains", [])
         assert [s["sidechainNumber"] for s in sidechains] == [SLOT], sidechains
 
-    def deposit(self, address, sats, beside=False, mine=True):
+    def deposit(self, address, sats, beside=False, mine=True, spend=None):
         """A deposit (M5) of `sats` to `address`: spending the treasury output
         (chained), or `beside` it, its own treasury output (aggregated), for
         the full enforcer's miner to consolidate. Mined unless `mine` is
-        false."""
+        false. Before activation, there is no treasury output, but `spend`
+        (txid, vout, sats) chains it to an earlier deposit's."""
         ctip = None if beside else self.full("ValidatorService/GetCtip", {"sidechainNumber": SLOT}).get("ctip")
+        if spend:
+            ctip = {"txid": {"hex": spend[0]}, "vout": spend[1], "value": spend[2]}
         old_value = int(ctip.get("value", 0)) if ctip else 0
         utxo = next(u for u in self.ecx.listunspent() if u["amount"] * COIN >= sats + ECX_FEE)
         inputs, prevtxs = [], []
@@ -245,6 +259,29 @@ class Test:
         """The last block with more than `confirmations` confirmations"""
         return self.ecx.getblockhash(self.ecx.getblockcount() - self.confirmations)
 
+    def serves(self, port, block_hash):
+        """Whether the enforcer at `port` serves the chain up to `block_hash`"""
+        try:
+            info = self.call(port, "ValidatorService/GetBlockHeaderInfo", {"blockHash": {"hex": block_hash}})["headerInfos"][0]
+            tip = self.call(port, "ValidatorService/GetChainTip")["blockHeaderInfo"]
+        except (urllib.error.URLError, KeyError, IndexError):
+            return False
+        ancestors = self.call(port, "ValidatorService/GetBlockHeaderInfo",
+                              {"blockHash": tip["blockHash"], "maxAncestors": tip.get("height", 0) - info.get("height", 0)})
+        return any(h["blockHash"]["hex"] == block_hash for h in ancestors.get("headerInfos", []))
+
+    def check_assumed(self):
+        """Assuming the slot active, the light enforcer reports the deposits
+        the full one does"""
+        tip = self.trusted_tip()
+        for port, name in ((self.assumed_port, "light"), (self.assumed_full_port, "full")):
+            wait_until(lambda: self.serves(port, tip), what=f"the assumed-active {name} enforcer serving {tip}")
+        request = {"sidechainId": SLOT, "endBlockHash": {"hex": tip}}
+        light = self.call(self.assumed_port, "ValidatorService/GetTwoWayPegData", request)
+        full = self.call(self.assumed_full_port, "ValidatorService/GetTwoWayPegData", request)
+        self.same(light, full)
+        return [e for b in full.get("blocks", []) for e in b["blockInfo"].get("events", [])]
+
     @staticmethod
     def same(light, full):
         assert light == full, f"\nlight: {json.dumps(light, indent=1)}\nfull: {json.dumps(full, indent=1)}"
@@ -276,13 +313,15 @@ class Test:
         self.log("Before the slot activates, nothing, but deposits if assumed active")
         self.mine(101)
         early = self.deposit("before-activation", COIN // 10)
+        # Spending the first one's output: it deposits all its value
+        chained = self.deposit("chained-before-activation", COIN // 20, spend=(early, 0, COIN // 10))
         self.mine(self.confirmations)
         assert self.check() == []
-        tip = self.trusted_tip()
-        wait_until(lambda: self.call(self.assumed_port, "ValidatorService/GetChainTip")["blockHeaderInfo"]["blockHash"]["hex"] == tip,
-                   what="the assumed-active light enforcer's tip")
-        events = self.peg_events(self.assumed_port, tip)
-        assert [(e["deposit"]["sequenceNumber"], e["deposit"]["outpoint"]["txid"]["hex"]) for e in events] == [("0", early)], events
+        # Both assumed-active enforcers report them, unnumbered, at their
+        # outputs' values
+        events = self.check_assumed()
+        assert [(e["deposit"]["sequenceNumber"], e["deposit"]["outpoint"]["txid"]["hex"], e["deposit"]["output"]["valueSats"])
+                for e in events] == [("0", early, str(COIN // 10)), ("0", chained, str(COIN // 10 + COIN // 20))], events
 
         self.log("Slot 83 activates")
         self.activate_slot()
@@ -294,10 +333,12 @@ class Test:
         self.mine(self.confirmations)
         events = self.check()
         assert [e["deposit"]["sequenceNumber"] for e in events] == ["0", "1", "2"], events
-        # Assumed active, the same deposits, numbered after the early one
-        assumed = self.peg_events(self.assumed_port, self.trusted_tip())
+        # Assumed active, the early ones, then the same deposits, numbered
+        # from activation as without the option
+        assumed = self.check_assumed()
         assert [(e["deposit"]["sequenceNumber"], e["deposit"]["output"]["valueSats"]) for e in assumed] == \
-            [("0", str(COIN // 10))] + [(str(int(e["deposit"]["sequenceNumber"]) + 1), e["deposit"]["output"]["valueSats"]) for e in events], assumed
+            [("0", str(COIN // 10)), ("0", str(COIN // 10 + COIN // 20))] + \
+            [(e["deposit"]["sequenceNumber"], e["deposit"]["output"]["valueSats"]) for e in events], assumed
 
         self.log("A bundle is proposed, voted for and paid out")
         self.full("BlockProducerService/SetWithdrawalBundlePolicy", {"policy": "WITHDRAWAL_BUNDLE_POLICY_KNOWN"})
@@ -362,6 +403,9 @@ class Test:
         self.spawn("light-restarted", light.args)
         self.mine(2)
         self.check()
+
+        self.log("Assumed active, still the same")
+        self.check_assumed()
 
         self.log("Calls it doesn't serve")
         try:
