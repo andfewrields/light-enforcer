@@ -94,10 +94,12 @@ height, the confirmations and the slot are constants in
 
 Checked against ECX mainnet's headers (synced from genesis to the tip,
 height 986,011, through the fork's reset and 42 of its dampened
-retargets, rejecting none) and against a full bip300301_enforcer at
-`master` (`da0f124`, after #696) on ECX regtest (see "Tests"). Its BIP300
-rules are `master`'s, which no release has yet: v1.0.1 numbers deposits
-differently (SideBoost doesn't use either numbering).
+retargets, rejecting none) and against a full bip300301_enforcer v1.1.0
+on ECX regtest (see "Tests"). Its BIP300 rules are v1.1.0's, the first
+release with aggregated deposits (v1.0.1 numbers deposits differently;
+SideBoost doesn't use either numbering). Like v1.1.0, it rejects a block
+whose body doesn't match its Merkle root or witness commitment, or whose
+commitment lacks the coinbase's witness reserved value.
 
 ## What to know
 
@@ -150,7 +152,7 @@ redone when the option is switched.
 | [`src/scanner.rs`](src/scanner.rs) | scans the trusted chain, handles reorgs, saves results |
 | [`src/server.rs`](src/server.rs) | the API SideBoost calls |
 
-For slot 83 it follows the enforcer's rules (`master`, after #696):
+For slot 83 it follows the enforcer's rules (v1.1.0):
 proposals and activation (M1, M2; before activation, treasury outputs are
 ordinary outputs), bundles proposed (M3) and bundles that expire, and the
 treasury, with aggregated deposits:
@@ -163,7 +165,7 @@ treasury, with aggregated deposits:
 - A payout (M6) spends the treasury output and maybe deposits of its block;
   its M6ID is over all the treasury it spends.
 - Deposits are numbered in their own sequence, payouts by the treasury
-  outputs so far, as `master` numbers them (SideBoost no longer uses either:
+  outputs so far, as v1.1.0 numbers them (SideBoost no longer uses either:
   it numbers deposits itself).
 
 Bundle votes (M4) aren't counted, since a payout is seen when it happens.
@@ -188,7 +190,7 @@ mines on it, and the light enforcer, then checks that both answer the same
 through slot 83's activation, deposits (chained, and two beside the treasury
 in one block), a bundle paid out, one expiring, a reorganization and a
 restart. It needs the ECX build (release `ecash-v1.2.0-core32.1`) and the
-enforcer's (`master`), from `ECX_BITCOIND` and `BIP300301_ENFORCER` or next
+enforcer's (v1.1.0), from `ECX_BITCOIND` and `BIP300301_ENFORCER` or next
 to this repository.
 
 ## License

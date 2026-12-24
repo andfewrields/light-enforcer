@@ -6,7 +6,7 @@
 //! state after it.
 //!
 //! This follows bip300301_enforcer's `connect_block` for the one slot (its
-//! `master` after #696: aggregated deposits, numbered apart from the
+//! v1.1.0, after #696: aggregated deposits, numbered apart from the
 //! treasury), so that the events (deposits, and withdrawal bundles
 //! submitted, failed or paid out, with their sequence numbers) are the ones a
 //! full enforcer reports for it. Blocks are assumed valid, so what a full
@@ -751,7 +751,7 @@ mod tests {
         }
     }
 
-    /// Aggregated deposits, as bip300301_enforcer's `master` has them
+    /// Aggregated deposits, as bip300301_enforcer has them since v1.1.0
     #[test]
     fn deposits_and_bundles() {
         let state = activated();

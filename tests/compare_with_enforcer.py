@@ -5,7 +5,7 @@
 """Compare the light enforcer with a full bip300301_enforcer on ECX regtest.
 
 Runs an ECX regtest node (ecash-com/bitcoin, release ecash-v1.2.0-core32.1),
-a full enforcer that mines on it (bip300301_enforcer `master`, with
+a full enforcer that mines on it (bip300301_enforcer v1.1.0, with
 aggregated deposits numbered apart from the treasury, #696), and the light
 enforcer following the node over P2P. Slot 83 is activated, takes deposits
 (chained, and several beside the treasury in one block, which the full

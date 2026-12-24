@@ -52,7 +52,7 @@ pub struct ScannedBlock {
 }
 
 /// The version of the slot's rules a scan follows: 1 for aggregated deposits,
-/// as bip300301_enforcer's `master` has them (0, the default, before). A scan
+/// as bip300301_enforcer has them since v1.1.0 (0, the default, before). A scan
 /// under other rules is done again.
 const RULES_VERSION: u32 = 1;
 

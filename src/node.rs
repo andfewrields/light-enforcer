@@ -63,6 +63,27 @@ pub enum GetBlockError {
 #[error("block {0} doesn't match its Merkle root or witness commitment")]
 pub struct BadBlock(BlockHash);
 
+/// Whether `block`'s body matches its Merkle root and witness commitment.
+/// `check_witness_commitment` accepts a block whose witnesses are all empty,
+/// which is also what a block stripped of its witness data looks like, so a
+/// commitment without the coinbase's witness reserved value (which ECX
+/// requires) is a mismatch too, as for the full enforcer.
+pub fn matches_commitments(block: &Block) -> bool {
+    block.check_merkle_root() && block.check_witness_commitment() && !is_missing_witness_reserved_value(block)
+}
+
+fn is_missing_witness_reserved_value(block: &Block) -> bool {
+    const MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    let Some(coinbase) = block.txdata.first() else {
+        return false;
+    };
+    let has_commitment = coinbase.output.iter().any(|out| {
+        let script = out.script_pubkey.as_bytes();
+        script.len() >= 38 && script.starts_with(&MAGIC)
+    });
+    has_commitment && coinbase.input.first().is_none_or(|input| input.witness.is_empty())
+}
+
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -279,13 +300,14 @@ impl Node {
 
     /// A block from a peer. Unrequested blocks are ignored; a requested one
     /// must match its header's Merkle root and witness commitment (its
-    /// header is the one requested, since it has its hash).
+    /// header is the one requested, since it has its hash), as the full
+    /// enforcer checks the blocks it reads (`checked_block`).
     pub fn block_received(&self, block: Block) -> Result<(), BadBlock> {
         let hash = block.block_hash();
         if !lock(&self.waiting).contains_key(&hash) {
             return Ok(());
         }
-        if !block.check_merkle_root() || !block.check_witness_commitment() {
+        if !matches_commitments(&block) {
             return Err(BadBlock(hash));
         }
         let block = Arc::new(block);
@@ -295,5 +317,110 @@ impl Node {
             let _send: Result<(), _> = waiter.send(block.clone());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{
+        Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Witness,
+        absolute::LockTime,
+        block::{Header, Version},
+        hashes::Hash as _,
+        script::Builder,
+        transaction,
+    };
+
+    use super::matches_commitments;
+
+    fn tx(input: OutPoint, witness: Witness, output: Vec<TxOut>) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: input,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness,
+            }],
+            output,
+        }
+    }
+
+    /// A block with a segwit spend, its witness commitment and the coinbase's
+    /// witness reserved value
+    fn segwit_block() -> Block {
+        let reserved = [0u8; 32];
+        let spend = tx(
+            OutPoint {
+                txid: bitcoin::Txid::all_zeros(),
+                vout: 0,
+            },
+            Witness::from_slice(&[vec![1u8]]),
+            vec![TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        );
+        let coinbase = tx(OutPoint::null(), Witness::from_slice(&[reserved]), vec![]);
+        let mut block = Block {
+            header: Header {
+                version: Version::TWO,
+                prev_blockhash: bitcoin::BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 0,
+                bits: CompactTarget::from_consensus(0x207fffff),
+                nonce: 0,
+            },
+            txdata: vec![coinbase, spend],
+        };
+        let commitment = Block::compute_witness_commitment(&block.witness_root().unwrap(), &reserved);
+        let mut data = [0u8; 36];
+        data[..4].copy_from_slice(&[0xaa, 0x21, 0xa9, 0xed]);
+        data[4..].copy_from_slice(commitment.as_byte_array());
+        let script = Builder::new()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .push_slice(data)
+            .into_script();
+        block.txdata[0].output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: script,
+        });
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        block
+    }
+
+    #[test]
+    fn commitments() {
+        let block = segwit_block();
+        assert!(matches_commitments(&block));
+
+        // Stripped of its witnesses: bitcoin's check_witness_commitment
+        // accepts it, but the coinbase lacks the witness reserved value
+        let mut stripped = block.clone();
+        for tx in &mut stripped.txdata {
+            tx.input[0].witness = Witness::new();
+        }
+        assert!(stripped.check_merkle_root() && stripped.check_witness_commitment());
+        assert!(!matches_commitments(&stripped));
+
+        // A wrong witness
+        let mut changed = block.clone();
+        changed.txdata[1].input[0].witness = Witness::from_slice(&[vec![2u8]]);
+        assert!(!matches_commitments(&changed));
+
+        // A wrong body
+        let mut changed = block.clone();
+        changed.txdata[1].output[0].value = Amount::from_sat(2);
+        assert!(!matches_commitments(&changed));
+
+        // No commitment and no witnesses: fine
+        let mut legacy = block;
+        legacy.txdata[0].output.pop();
+        for tx in &mut legacy.txdata {
+            tx.input[0].witness = Witness::new();
+        }
+        legacy.header.merkle_root = legacy.compute_merkle_root().unwrap();
+        assert!(matches_commitments(&legacy));
     }
 }
